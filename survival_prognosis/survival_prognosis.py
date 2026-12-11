@@ -14,24 +14,25 @@
 # To start project in the morning: change into Project Folder    :   cd ~/projects/survival-prognosis                                      #
 #                                  start Virtual Environment     :   source .venv/bin/activate                                             # 
 #                                                                                                                                          #
-# Created 3 Tables in cpp-production-db Instance    :   Feedback Table         : User Feedback                                             #
-#                                                   :   Subscription Table     : Subcription Fees                                          #
-#                                                   :   Audit Table            : PHI/HIPAA Compliance                                      #
+# Created 3 Tables in cpp-production-db Instance    :   Feedback Table: feedback          : User Feedback                                             #
+#                                                   :   Subscription Table: subscriptions : Subcription Fees                                          #
+#                                                   :   Audit Table: audit_logs           : PHI/HIPAA Compliance                                      #
 #                                                                                                                                          #
-#                                                   :  DB-Instance : cpp-production-db                                                     #
+#                                                   :  DB-Instance : cpp-production-10g-db                                                     #
 #                                                   :  DB_USER     : postgres (automatically set as default when created)                  #
-#                                                   :  DB_PASSWORD : FyIdiot&00                                                            #
+#                                                   :  DB_PASSWORD : FyIdiot&00 / new instance PW is: FyIdiot&01                                              #
 #                                                   :  DB_NAME     : postgres (automatically set as default when created)                  #
 #                                                   :  DB_HOST     : /cloudsql/healthcare-analytics-v1:us-central1:cpp-production-db       #
 #                                                                                                                                          #
-# To write to database locally start proxy          :  ./cloud-sql-proxy healthcare-analytics-v1:us-central1:cpp-production-db --port=5432 #
+# To write to database locally start proxy   OLD    :  ./cloud-sql-proxy healthcare-analytics-v1:us-central1:cpp-production-db --port=5432 #
+# To write to database locally start proxy      :  ./cloud-sql-proxy healthcare-analytics-v1:us-central1:cpp-production-10g-db --port=5432 #
 # **************************************************************************************************************************************** #                  
 
 # **************************************************************************************************************************************** #
 # Application url:          https://healthcare-analytics-v1.web.app/                                                                       #
 #                           https://survival-prognosis-service-100651041936.us-central1.run.app/                                           #
 #                           https://clinicalprognosis.app                                                                                  #
-# Custom Domain Name        clinicalprognosis.app       --> url to start the app                                                          #                       
+# Custom Domain Name        clinicalprognosis.app       --> url to start the app                                                           #                       
 # **************************************************************************************************************************************** #
 
 # **************************************************************************************************************************************** #
@@ -45,7 +46,7 @@
 
 # **************************************************************************************************************************************** #
 # GitHub USR/PWD/email  : robrodrd/FyIdiot&00/robrodrd@gmail.com                                                                           #
-# Stripe USR/PWD        : robrodrd@gmail.com/mlai00mlai00 ?                                                                                #
+# Stripe USR/PWD        : robrodrd@gmail.com/mlai00mlai00                                                                                  #
 # WSL USR/PWD           : test1/mlai00                                                                                                     #
 # Docker USR/PWD/email  : robrodrd/FyIdiot&00/robrodrd@gmail.com                                                                           #
 # **************************************************************************************************************************************** #
@@ -57,13 +58,15 @@ from typing import List, Union, Optional, Any
 import io
 import reflex as rx
 from fastapi.staticfiles import StaticFiles
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 import base64
 import tempfile
 import os
 from dotenv import load_dotenv
 import psycopg2
 from weasyprint import HTML
+import stripe
 import pandas as pd
 import numpy as np
 import re
@@ -78,8 +81,133 @@ import logging
 import resend
 from sklearn.metrics import roc_auc_score
 import warnings
+import json
 
 load_dotenv()   # Load environment variables from the .env file in the root directory
+
+def _normalize_cat_str(val) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return str(val)
+    s = str(val).strip()
+    try:
+        f = float(s)
+        if not pd.isna(f) and f.is_integer() and "." in s:
+            return str(int(f))
+    except ValueError:
+        pass
+    return s
+
+_ROMAN_ORDER = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+}
+
+def _natural_sort_key(val: str) -> tuple:
+    s = val.strip()
+    lower = s.lower()
+
+    # Exact Roman numeral (e.g., "I", "II", "III", "IV")
+    if lower in _ROMAN_ORDER:
+        return (0, _ROMAN_ORDER[lower], lower)
+
+    # Leading Roman numeral prefix (e.g., "Grade II", "Stage III")
+    parts = re.split(r"(\s+|-|_)", lower)
+    if parts and parts[0] in _ROMAN_ORDER:
+        rest = tuple(
+            (0, int(tok), "") if tok.isdigit() else (1, 0, tok)
+            for tok in parts[1:]
+            if tok.strip()
+        )
+        return (1, _ROMAN_ORDER[parts[0]], rest)
+
+    # Numeric / natural alphanumeric sort (e.g., "2" before "10")
+    tokens = re.split(r"(\d+)", lower)
+    nat = tuple((0, int(tok), "") if tok.isdigit() else (1, 0, tok) for tok in tokens if tok)
+    return (2, 0, nat)
+
+# ---------------------------------- 1. Logger setup -------------------------------- #
+logger = logging.getLogger(__name__)
+
+# --- 2. Shared DB connection helper module --- #
+def get_db_connection():
+    """Create a psycopg2 connection matching local TCP proxy or Cloud Run Unix socket."""
+    if "K_SERVICE" not in os.environ:
+        db_host = "127.0.0.1"
+    else:
+        db_host = os.environ.get("DB_HOST", "127.0.0.1")
+
+    connect_args = {
+        "dbname": os.environ.get("DB_NAME", "postgres"),
+        "user": os.environ.get("DB_USER", "postgres"),
+        "password": os.environ.get("DB_PASSWORD", ""),
+        "host": db_host,
+    }
+
+    if not db_host.startswith("/"):
+        connect_args["port"] = os.environ.get("DB_PORT", "5432")
+
+    return psycopg2.connect(**connect_args)
+
+# 3. Audit logger helper (module-level, outside State)
+def log_audit_event(
+    action: str,
+    actor: Optional[str] = None,
+    details: Optional[dict[str, Any] | str] = None,
+) -> bool:
+    """
+    Append-only HIPAA audit logger for PostgreSQL `audit_logs`.
+    Never pass PHI in `actor` or `details`.
+    """
+    utc_now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    safe_actor = (actor or "anonymous").strip()[:255]
+
+    if details is None:
+        serialized_details = "{}"
+    elif isinstance(details, str):
+        serialized_details = details
+    else:
+        serialized_details = json.dumps(details, default=str, sort_keys=True)
+
+    query = """
+        INSERT INTO audit_logs (action, actor, details, timestamp)
+        VALUES (%s, %s, %s, %s);
+    """
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                query,
+                (action, safe_actor, serialized_details, utc_now_naive),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        logger.error("Failed to write audit log for action=%s: %s", action, exc)
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+# Initialize Stripe with your test secret key (ideally loaded from an environment variable)
+stripe.api_key = os.getenv("STRIPE_SECRET_KEY", "your_test_secret_key_here")
 
 # --- Suppress non-unique index warnings from lifelines ---
 warnings.filterwarnings(
@@ -141,10 +269,283 @@ def make_initial_figure():
     )
     return fig
 
+def _clean_str(val) -> str:
+    if val is None or isinstance(val, rx.Var):
+        return ""
+    return str(val).strip()
+
 # ------------------------------------------------------------------------------------------------------------------------------------- #
 # ------------------------------------------------------ STATE CLASS ------------------------------------------------------------------ #
 class State(rx.State):
+
+    restore_email_input: str = ""
+    restore_error_message: str = ""
+    is_restoring: bool = False
+
+    # Persists the verified subscriber email in browser localStorage across restarts
+    persisted_email: str = rx.LocalStorage("")
+    persisted_subscribed: str = rx.LocalStorage("false")
+    persisted_last_verified: str = rx.LocalStorage("")
+
+    def _has_active_stripe_subscription(self, email: str) -> bool:
+        """
+        Queries Stripe customers by email and returns True if at least one
+        customer currently has an 'active' subscription.
+        """
+        actor_email = (email or "anonymous").strip()
+        try:
+            customers = stripe.Customer.list(email=email, limit=10)
+            for customer in customers.data:
+                subs = stripe.Subscription.list(
+                    customer=customer.id, status="active", limit=1
+                )
+                if subs.data:
+                    log_audit_event(
+                        action="subscription_verified",
+                        actor=actor_email,
+                        details={
+                            "provider": "stripe",
+                            "status": "active",
+                            "mode": "live_api_check",
+                        },
+                    )
+                    return True
+
+            log_audit_event(
+                action="subscription_verification_failed",
+                actor=actor_email,
+                details={
+                    "provider": "stripe",
+                    "status": "no_active_subscription",
+                    "mode": "live_api_check",
+                },
+            )
+            return False
+        except Exception as exc:
+            # Avoid locking out a valid user on transient Stripe/network errors
+            logger.warning("Stripe re-verification failed for %s: %s", actor_email, exc)
+            log_audit_event(
+                action="subscription_verification_failed",
+                actor=actor_email,
+                details={
+                    "provider": "stripe",
+                    "status": "error_fail_open",
+                    "mode": "live_api_check",
+                },
+            )
+            return True
+
+    async def check_persisted_session(self):
+        """
+        Runs on page load to restore session state from browser local_storage
+        if a valid persistent subscription flag exists, and re-verifies active
+        status with Stripe once every 24 hours.
+        """
+        yield
+
+        is_persisted = _clean_str(self.persisted_subscribed).lower() == "true"
+        clean_email = _clean_str(self.persisted_email).lower()
+
+        if not (is_persisted and clean_email):
+            return
+
+        # Restore immediately so the UI renders fast on load
+        self.is_subscribed = True
+        self.user_email = clean_email
+        print(f"SESSION RESTORED from localStorage for: {self.user_email}")
+
+        # Skip Stripe lookup if verified within the last 24 hours
+        now_utc = datetime.now(timezone.utc)
+        last_verified_str = _clean_str(self.persisted_last_verified)
+        if last_verified_str:
+            try:
+                last_dt = datetime.fromisoformat(last_verified_str)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if (now_utc - last_dt) < timedelta(hours=24):
+                    return
+            except ValueError:
+                pass  # Re-verify if stored timestamp is malformed
+
+        # Re-check Stripe off the main event loop
+        has_active_sub = await asyncio.to_thread(
+            self._has_active_stripe_subscription, clean_email
+        )
+
+        if has_active_sub:
+            self.persisted_last_verified = now_utc.isoformat()
+        else:
+            self.is_subscribed = False
+            self.user_email = ""
+            self.persisted_subscribed = "false"
+            self.persisted_email = ""
+            self.persisted_last_verified = ""
+            print(f"SESSION REVOKED (subscription inactive) for: {clean_email}")
+
+    def set_restore_email_input(self, value: str):
+        """Explicit custom setter to bypass auto-generation issues."""
+        self.restore_email_input = value
     
+    # --- Looks up user email in Stripe, checks for an active subscription and restores session if valid --- #
+    async def restore_subscription_by_email(self):
+        """
+        Restores access by verifying an active Stripe subscription matching the provided email.
+        Handles multi-customer records in Stripe and persists the session upon success.
+        """
+        email_to_check = self.restore_email_input.strip().lower()
+        if not email_to_check:
+            print("ERROR: No email provided for restoration.")
+            self.restore_error_message = "Please enter a valid email address."
+            return
+
+        # Prevent duplicate concurrent restore attempts
+        if self.is_restoring:
+            return
+
+        self.is_restoring = True
+        self.restore_error_message = ""
+
+        try:
+            stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+            
+            # 1. Fetch up to 10 customers matching the email to handle duplicate records safely
+            customers = await asyncio.to_thread(
+                stripe.Customer.list,
+                email=email_to_check,
+                limit=10
+            )
+
+            if not customers.data:
+                print(f"No Stripe customer found for email: {email_to_check}")
+                self.restore_error_message = "No active subscription found for this email."
+                return
+
+            # 2. Iterate through customer records to find one with an active subscription
+            active_subscription_found = False
+            for customer in customers.data:
+                subscriptions = await asyncio.to_thread(
+                    stripe.Subscription.list,
+                    customer=customer.id,
+                    status="active",
+                    limit=1
+                )
+
+                if subscriptions.data:
+                    # Active subscription found! Restore session and persist.
+                    self.is_subscribed = True
+                    self.show_upgrade_modal = False
+                    self.user_email = (customer.email or email_to_check).strip().lower()
+                    
+                    # --- Persist to browser localStorage ---
+                    self.persisted_subscribed = "true"
+                    self.persisted_email = self.user_email
+                    self.persisted_last_verified = datetime.now(timezone.utc).isoformat()
+                    
+                    self.restore_error_message = ""
+                    self.restore_email_input = ""
+                    active_subscription_found = True
+                    
+                    print(f"SUCCESS: Restored subscription for customer: {customer.id} ({self.user_email}).")
+                    break
+
+            if not active_subscription_found:
+                print(f"Matching customers found for {email_to_check}, but no active subscriptions exist.")
+                self.restore_error_message = "No active subscription found for this email."
+
+        except Exception as e:
+            print(f"ERROR during subscription restoration [{type(e).__name__}]: {e}")
+            self.restore_error_message = "An error occurred during lookup. Please try again."
+        
+        finally:
+            self.is_restoring = False
+    
+    # ------------------------------- Creates a Stripe Checkout session and redirects the user to payment ----------------------------- #
+    async def proceed_to_checkout(self, tier: str):
+        try:
+            # Map your tier names to your actual Stripe Price IDs from your dashboard
+            price_mapping = {
+                "monthly": "price_1Uc6mIIgOt8jBEgl6TP9nLFb",       # --- Replace with your actual Monthly Price ID --- #
+                "annual": "price_1Uc6w0IgOt8jBEgl7U24pbkY",        # --- Replace with your actual Annual Price ID --- #
+            }
+
+            price_id = price_mapping.get(tier)
+            if not price_id:
+                print(f"Invalid tier selected: {tier}")
+                return
+    
+            # Create the Stripe Checkout Session asynchronously via thread pool
+            checkout_session = await asyncio.to_thread(
+                stripe.checkout.Session.create,
+                payment_method_types=["card"],
+                line_items=[{
+                    "price": price_id,
+                    "quantity": 1,
+                }],
+                mode="subscription",  # Or "payment" depending on your billing setup
+                success_url=(
+                    "http://localhost:3000/?session_id={CHECKOUT_SESSION_ID}"
+                ),
+                cancel_url="http://localhost:3000/",
+                client_reference_id=(
+                    "user_12345"  # Replace with your actual logged-in user's ID/UUID
+                ),
+            )   # --- end of checkout session
+
+            # Redirect the user to Stripe's hosted checkout page
+            return rx.redirect(checkout_session.url)
+
+        except Exception as e:
+            print(f"Stripe Checkout Error: {str(e)}")
+            # Optionally set an error state here to show in the UI if needed
+    
+    async def check_payment_return(self):
+        session_id = self.router.url.query_parameters.get("session_id")
+        #print(f"DEBUG: check_payment_return triggered. Session ID found: {session_id}")
+        
+        if not session_id:
+            return
+
+        try:
+            stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+            
+            # Offload the blocking retrieval call to a thread pool
+            session = await asyncio.to_thread(
+                stripe.checkout.Session.retrieve, 
+                session_id
+            )
+            #print(f"DEBUG: Stripe session retrieved successfully. Status: {session.payment_status}")
+
+            if session.payment_status == "paid":
+                customer_email = session.customer_details.email if session.customer_details else "unknown"
+                stripe_customer_id = session.customer
+
+                self.is_subscribed = True
+                self.show_upgrade_modal = False
+                self.user_email = customer_email
+
+                # --- Persist to browser localStorage ---
+                self.persisted_subscribed = "true"
+                self.persisted_email = self.user_email
+                self.persisted_last_verified = datetime.now(timezone.utc).isoformat()
+                
+                print(f"SUCCESS: Verified payment for customer: {stripe_customer_id} ({self.user_email}). Unlocking UI.")
+                return rx.redirect("/")
+
+        except Exception as e:
+            print(f"ERROR verifying Stripe checkout session [{type(e).__name__}]: {e}")
+    
+    # Subscription & Modal State Variables
+    is_subscribed: bool = False
+    show_upgrade_modal: bool = False
+    user_email: str = ""
+
+    # Modal Event Handlers
+    def trigger_upgrade_flow(self):
+      self.show_upgrade_modal = True        # --- Pops up Subscription Modal --- #
+
+    def close_upgrade_modal(self):
+      self.show_upgrade_modal = False
+
     km_error_message: str = ""
     km_warning_message: str = ""
     
@@ -544,70 +945,141 @@ The primary evaluation cohort comprised {total_n} patients, recording {events_n}
 The multivariable prognostic model demonstrates robust discrimination, calibration, and net clinical benefit for survival outcome forecasting."""
     
     @rx.event
-    def export_edited_manuscript_docx(self):
+    async def export_edited_manuscript_docx(self):
+        import asyncio
         import docx
-        import io
+        #import io
         from docx.shared import Inches, Pt, RGBColor
         from docx.enum.text import WD_ALIGN_PARAGRAPH
 
         model_name = getattr(self, "selected_model", "")
         if "Kaplan-Meier Survival" in model_name:
             filename = "KM_clinical_manuscript_template.docx"
+            model_type = "kaplan_meier"
         elif "Cox Proportional Hazards" in model_name:
             filename = "CPH_clinical_manuscript_template.docx"
+            model_type = "cox_proportional_hazards"
         else:
             filename = "clinical_manuscript_template.docx"
+            model_type = "unknown"
 
-        doc = docx.Document()
+        base_dataset = getattr(self, "selected_dataset", "N/A")
+        if "Breast" in base_dataset or "GBSG2" in base_dataset:
+            dataset_source = "builtin_gbsg2"
+        elif "Lung" in base_dataset or "NCCTG" in base_dataset:
+            dataset_source = "builtin_ncctg"
+        else:
+            dataset_source = "custom_upload"
 
-        # Page setup
-        for section in doc.sections:
-            section.top_margin = Inches(1.0)
-            section.bottom_margin = Inches(1.0)
-            section.left_margin = Inches(1.0)
-            section.right_margin = Inches(1.0)
+        actor_email = (
+            getattr(self, "stripe_email", None)
+            or getattr(self, "persisted_email", None)
+            or getattr(self, "subscription_email", None)
+            or getattr(self, "email", None)
+            or ""
+        ).strip()
 
-        # Parse text block line by line and format into Word elements
-        lines = self.editable_manuscript_text.split("\n")
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("# "):
-                p = doc.add_paragraph()
-                run = p.add_run(stripped[2:])
-                run.font.name = "Calibri"
-                run.font.size = Pt(16)
-                run.font.bold = True
-                run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for main title
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p.paragraph_format.space_after = Pt(4)
-            elif stripped.startswith("## "):
-                p = doc.add_paragraph()
-                run = p.add_run(stripped[3:])
-                run.font.name = "Calibri"
-                run.font.size = Pt(13)
-                run.font.bold = True
-                run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for subtitle & section headings
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p.paragraph_format.space_before = Pt(14)
-                p.paragraph_format.space_after = Pt(6)
-            else:
-                p = doc.add_paragraph()
-                run = p.add_run(stripped)
-                run.font.name = "Calibri"
-                run.font.size = Pt(11)
-                run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for body text
-                p.paragraph_format.space_after = Pt(6)
-                p.paragraph_format.line_spacing = 1.15
+        timeline_vals = getattr(self, "timeline_values", None)
+        timeline_range = (
+            list(timeline_vals)
+            if isinstance(timeline_vals, (list, tuple)) and len(timeline_vals) == 2
+            else None
+        )
 
-        # Save document into an in-memory byte stream instead of the public folder
-        file_stream = io.BytesIO()
-        doc.save(file_stream)
-        file_stream.seek(0)
-        
-        # Stream bytes directly via Reflex download handler (matching your PDF workflow)
-        return rx.download(data=file_stream.getvalue(), filename=filename)
+        is_full_cohort = None
+        if model_type == "kaplan_meier":
+            is_full_cohort = bool(
+                getattr(self, "is_full_cohort", False)
+                or (
+                    "Full Cohort" in str(getattr(self, "g1_detailed_label", ""))
+                    and "Full Cohort" in str(getattr(self, "g2_detailed_label", ""))
+                )
+            )
+
+        manuscript_text = getattr(self, "editable_manuscript_text", "") or ""
+
+        def _build_docx_bytes(text_content: str) -> bytes:
+            doc = docx.Document()
+
+            # Page setup
+            for section in doc.sections:
+                section.top_margin = Inches(1.0)
+                section.bottom_margin = Inches(1.0)
+                section.left_margin = Inches(1.0)
+                section.right_margin = Inches(1.0)
+
+            # Parse text block line by line and format into Word elements
+            lines = text_content.split("\n")
+            for line in lines:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("# "):
+                    p = doc.add_paragraph()
+                    run = p.add_run(stripped[2:])
+                    run.font.name = "Calibri"
+                    run.font.size = Pt(16)
+                    run.font.bold = True
+                    run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for main title
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.paragraph_format.space_after = Pt(4)
+                elif stripped.startswith("## "):
+                    p = doc.add_paragraph()
+                    run = p.add_run(stripped[3:])
+                    run.font.name = "Calibri"
+                    run.font.size = Pt(13)
+                    run.font.bold = True
+                    run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for subtitle & section headings
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.paragraph_format.space_before = Pt(14)
+                    p.paragraph_format.space_after = Pt(6)
+                else:
+                    p = doc.add_paragraph()
+                    run = p.add_run(stripped)
+                    run.font.name = "Calibri"
+                    run.font.size = Pt(11)
+                    run.font.color.rgb = RGBColor(0, 0, 0)  # Pure Black for body text
+                    p.paragraph_format.space_after = Pt(6)
+                    p.paragraph_format.line_spacing = 1.15
+
+            file_stream = io.BytesIO()
+            doc.save(file_stream)
+            file_stream.seek(0)
+            return file_stream.getvalue()
+
+        try:
+            docx_bytes = await asyncio.to_thread(_build_docx_bytes, manuscript_text)
+
+            await asyncio.to_thread(
+                log_audit_event,
+                action="manuscript_docx_exported",
+                actor=actor_email,
+                details={
+                    "report_type": "manuscript",
+                    "format": "docx",
+                    "model_type": model_type,
+                    "dataset_source": dataset_source,
+                    "is_full_cohort": is_full_cohort,
+                    "timeline_range": timeline_range,
+                },
+            )
+
+            return rx.download(data=docx_bytes, filename=filename)
+        except Exception as e:
+            print(f"Manuscript DOCX Generation Error: {e}")
+            await asyncio.to_thread(
+                log_audit_event,
+                action="manuscript_docx_export_failed",
+                actor=actor_email,
+                details={
+                    "report_type": "manuscript",
+                    "format": "docx",
+                    "model_type": model_type,
+                    "dataset_source": dataset_source,
+                    "reason": "docx_render_error",
+                },
+            )
+            return
     
     risk_stratified_km_fig: go.Figure = go.Figure()
     risk_stratified_km_summary_text: str = ""
@@ -1328,6 +1800,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
     # -------------------------------------- BASELINE CHARACTERISTICS TABLE 1 ---------------------------------------- #
     def _generate_table_one(self, df1=None, df2=None):
+        
         if df1 is None:
             df1 = getattr(self, "current_df1", None)
         if df2 is None:
@@ -1355,26 +1828,65 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
         for col in combined_df.columns:
             col_str = str(col)
+
+            if hasattr(self, "columns_to_hide") and col_str in self.columns_to_hide:
+                continue
+            if hasattr(self, "csv_columns") and self.csv_columns and col_str not in self.csv_columns:
+                continue
+
             if col_str.lower() not in ["time", "event", "status", "futime", "fustat", "time_col", "event_col"]:
-                raw_cats = sorted([str(v) for v in combined_df[col].dropna().unique()])
-                
+                raw_cats = sorted(
+                    {_normalize_cat_str(v) for v in combined_df[col].dropna().unique() if _normalize_cat_str(v) != ""},
+                    key=_natural_sort_key,
+                )
+
                 if col_str in existing_configs:
                     cfg = existing_configs[col_str]
-                    if "mappings" not in cfg or not isinstance(cfg["mappings"], dict):
-                        cfg["mappings"] = {}
+                    old_mappings = cfg.get("mappings") if isinstance(cfg.get("mappings"), dict) else {}
+                    cleaned_mappings = {}
+
+                    for k, v in old_mappings.items():
+                        norm_k = _normalize_cat_str(k)
+                        if not norm_k:
+                            continue
+                        has_custom_label = v is not None and str(v) != str(k) and str(v) != norm_k
+                        if norm_k not in cleaned_mappings:
+                            cleaned_mappings[norm_k] = v if has_custom_label else norm_k
+                        elif has_custom_label and cleaned_mappings[norm_k] == norm_k:
+                            cleaned_mappings[norm_k] = v
+
                     for cat in raw_cats:
-                        if cat not in cfg["mappings"]:
-                            cfg["mappings"][cat] = cat
+                        if cat not in cleaned_mappings:
+                            cleaned_mappings[cat] = cat
+
+                    cfg["mappings"] = cleaned_mappings
                 else:
                     unique_count = len(raw_cats)
                     var_type = "Categorical" if unique_count < 8 else "Continuous"
+                    mappings = {}
+
+                    if var_type == "Categorical":
+                        col_lower = col_str.lower()
+                        if any(term in col_lower for term in ["sex", "gender"]):
+                            for cat in raw_cats:
+                                c_low = cat.strip().lower()
+                                if c_low in ["1", "m", "male"]:
+                                    mappings[cat] = "Male"
+                                elif c_low in ["2", "f", "female"]:
+                                    mappings[cat] = "Female"
+                                else:
+                                    mappings[cat] = cat
+                        else:
+                            mappings = {cat: cat for cat in raw_cats}
+
                     cfg = {
                         "name": col_str,
                         "include": True,
                         "label": col_str.replace(".", " ").replace("_", " ").title(),
                         "type": var_type,
-                        "mappings": {cat: cat for cat in raw_cats}
+                        "mappings": mappings,
                     }
+
                 updated_configs.append(cfg)
 
         self.column_configs = updated_configs
@@ -1425,29 +1937,36 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 })
 
             elif var_type == "Categorical":
-                clean_label = re.sub(r'<[^>]*>', '', str(label)).strip()
-
                 table_rows.append({
-                    "variable": clean_label,
+                    "variable": label,
                     "type": "Header",
                     "group1": "",
                     "group2": "",
                     "p_value": ""
                 })
 
+                s1_norm = s1.map(_normalize_cat_str)
+                s1_valid = s1_norm[s1_norm != ""]
+
                 if is_full_cohort or df2 is None or df2.empty:
-                    all_cats = sorted(list(s1.astype(str).unique()))
+                    s2_valid = pd.Series(dtype=str)
+                    all_cats = sorted(s1_valid.unique(), key=_natural_sort_key)
                 else:
-                    all_cats = sorted(list(set(s1.astype(str).unique()).union(set(s2.astype(str).unique()))))
-                
+                    s2_norm = s2.map(_normalize_cat_str)
+                    s2_valid = s2_norm[s2_norm != ""]
+                    all_cats = sorted(
+                        set(s1_valid.unique()).union(set(s2_valid.unique())),
+                        key=_natural_sort_key,
+                    )
+
                 mappings = cfg.get("mappings", {})
 
                 p_val_str = "N/A"
                 if not is_full_cohort and df2 is not None and not df2.empty:
                     try:
                         contingency_table = pd.crosstab(
-                            pd.concat([df1[col], df2[col]]),
-                            pd.Series([1]*len(df1) + [2]*len(df2), name="group")
+                            pd.concat([s1_valid, s2_valid]),
+                            pd.Series([1] * len(s1_valid) + [2] * len(s2_valid), name="group")
                         )
                         if contingency_table.shape[0] > 1 and contingency_table.shape[1] > 1:
                             chi2, p_val, dof, ex = stats.chi2_contingency(contingency_table)
@@ -1457,13 +1976,13 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                         pass
 
                 for idx, cat in enumerate(all_cats):
-                    n1 = int((s1.astype(str) == cat).sum())
-                    pct1 = (n1 / len(s1) * 100) if len(s1) > 0 else 0.0
+                    n1 = int((s1_valid == cat).sum())
+                    pct1 = (n1 / len(s1_valid) * 100) if len(s1_valid) > 0 else 0.0
                     g1_str = f"{n1} ({pct1:.1f}%)"
 
                     if not is_full_cohort:
-                        n2 = int((s2.astype(str) == cat).sum())
-                        pct2 = (n2 / len(s2) * 100) if len(s2) > 0 else 0.0
+                        n2 = int((s2_valid == cat).sum())
+                        pct2 = (n2 / len(s2_valid) * 100) if len(s2_valid) > 0 else 0.0
                         g2_str = f"{n2} ({pct2:.1f}%)"
                     else:
                         g2_str = ""
@@ -1480,9 +1999,8 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
         self.table_one_data = table_rows
 
-        
     @rx.event
-    def download_active_report(self):
+    async def download_active_report(self):
         model_name = getattr(self, "selected_model", "")        # Get selected_model Name --- #
     
         if not model_name or model_name.strip() == "":          # --- Trigger inline warning if no Model was selected --- #
@@ -1496,9 +2014,9 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         
         # --- Route based on the active model for Report Generation: either KM-Report or CPH-Report --- #
         if "Kaplan-Meier Survival" in model_name:
-            return self.export_km_pdf_report()
+            return await self.export_km_pdf_report()
         elif "Cox Proportional Hazards" in model_name:
-            return self.export_cph_pdf_report()
+            return await self.export_cph_pdf_report()
         # Future expansion example:
         # elif "Competing Risks" in model_name:
         #     return self.export_competing_risks_report()
@@ -1539,7 +2057,8 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             yield
 
     async def handle_disabled_manuscript_click(self):
-        """Triggers an inline warning when manuscript editing is attempted on stale data."""
+        """Triggers an inline 
+         when manuscript editing is attempted on stale data."""
         if not self.results_ready:
             self.show_manuscript_warning = True
             yield
@@ -1555,6 +2074,9 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
     column_configs: list[dict] = []
 
     def _init_column_configs(self, df):
+        
+        print(f"[2103: DEBUG _init_column_configs] df_none={df is None} shape={df.shape if df is not None and not df.empty else None}", flush=True)
+        
         """Dynamically initialize column configs, only generating mappings for categorical variables."""
         if df is None or df.empty:
             self.column_configs = []
@@ -1577,8 +2099,15 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             
             # 🎯 CRITICAL: Only generate mapping lists for categorical variables with a manageable number of unique values!
             if not is_continuous:
-                unique_vals = [str(val) for val in sorted(df[col].dropna().unique())]
-                mappings_list = [{"raw": val, "label": val} for val in unique_vals]
+                norm_vals = list(
+                    dict.fromkeys(
+                        _normalize_cat_str(val)
+                        for val in sorted(df[col].dropna().unique(), key=_natural_sort_key)
+                        if _normalize_cat_str(val) != ""
+                    )
+                )
+                mappings_list = [{"raw": val, "label": val} for val in norm_vals]
+                print(f"  -> [2129: DEBUG _init_col_cfg] col={col} dtype={df[col].dtype} nunique={df[col].nunique()} summary_type={summary_type} sample_raw={[m['raw'] for m in mappings_list[:8]]}", flush=True)
             else:
                 mappings_list = [] # Continuous variables don't need value mappings
 
@@ -1591,34 +2120,31 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             })
         
         self.column_configs = configs
-        #print(f"--- DEBUG: Initialized {len(configs)} column configs with pre-populated mappings ---")
+        print(f"[2142: DEBUG _init_column_configs DONE] total_configs={len(configs)}", flush=True)
 
     @rx.event
     def open_baseline_modal(self):
         """Triggered exclusively by the customization panel button."""
-        
-        print("🟢 [DEBUG : 1517 : - BUTTON CLICKED]: open_baseline_modal triggered.")
-
         self.is_baseline_modal_open = True
         self.init_baseline_config()
-
-        print(f"🟢 [DEBUG : 1522 - BUTTON FINISHED]: table_one_data rows count = {len(self.table_one_data)}")
 
     @rx.event
     def set_baseline_modal_open(self, open: bool):
         """Triggered exclusively by the dialog's on_open_change."""
         self.is_baseline_modal_open = open
         if open:
-            self.init_baseline_config()
+            self.init_baseline_config
 
     def set_is_baseline_modal_open(self, open: bool):
         self.is_baseline_modal_open = open
         if open:
             self.init_baseline_config()
 
+    # -------------- Default Initial Display of Baseline Demographics & Clinical Characteristics on Screen Modal ---------------- #
     def init_baseline_config(self):
         # ---------- Populates column configurations based on the active dataset columns ------------ #
-        # Ensure we have a dataframe loaded
+        # Ensure dataframe is loaded --- #
+        
         if hasattr(self, "df") and self.df is not None:
             # Get existing configured column names to preserve user changes across re-opens
             existing_names = {cfg["name"] for cfg in self.column_configs}
@@ -1634,6 +2160,8 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                     # Heuristic to guess continuous vs categorical
                     is_num = pd.api.types.is_numeric_dtype(self.df[col])
                     var_type = "Continuous" if is_num and self.df[col].nunique() > 10 else "Categorical"
+
+                    print(f"[2178: DBG init_baseline col] col={col} dtype={self.df[col].dtype} var_type={var_type}", flush=True)
                     
                     self.column_configs.append({
                         "name": col,
@@ -1642,10 +2170,11 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                         "type": var_type
                     })
 
+    # ---------- Display of Baseline Demographics & Clinical Characteristics when Switching between Continuous/Categorical ----- #
     @rx.event
     def update_col_config(self, name: str, key: str, value):
         """Generic handler to update include status, label, or variable type."""
-        print(f"\n--- DEBUG update_col_config ---")
+        print(f"\n----------------------- 2183: DEBUG update_col_config --------------------------")
         print(f"Received request: variable='{name}', key='{key}', value={value} (type: {type(value)})")
         
         updated_configs = []
@@ -1653,6 +2182,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         
         # Determine the active dataframe to extract unique values from if switching to categorical
         active_df = self.current_df1 if hasattr(self, "current_df1") and not self.current_df1.empty else getattr(self, "df", None)
+        print(f"[2197: DBG update_col_config] active_df_source={'current_df1' if hasattr(self, 'current_df1') and not self.current_df1.empty else 'df'} shape={active_df.shape if active_df is not None else None}", flush=True)
 
         for cfg in self.column_configs:
             if cfg.get("name") == name:
@@ -1662,9 +2192,18 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 # Automatically populate mappings_list if switching to Categorical
                 if key == "type" and value == "Categorical":
                     if active_df is not None and name in active_df.columns:
-                        unique_vals = [str(val) for val in active_df[name].dropna().unique()]
-                        new_cfg["mappings_list"] = [{"raw": val, "label": val} for val in unique_vals]
-                        print(f"  -> Generated {len(unique_vals)} category mappings for {name}")
+                        norm_vals = list(
+                            dict.fromkeys(
+                                _normalize_cat_str(val)
+                                for val in sorted(active_df[name].dropna().unique(), key=_natural_sort_key)
+                                if _normalize_cat_str(val) != ""
+                            )
+                        )
+
+                        print(f"  -> [2209: DBG mappings_list] col={name} dtype={active_df[name].dtype} unique_vals={norm_vals[:10]}", flush=True)
+
+                        new_cfg["mappings_list"] = [{"raw": val, "label": val} for val in norm_vals]
+                        #print(f"  -> Generated {len(unique_vals)} category mappings for {name}")
 
                 updated_configs.append(new_cfg)
                 found = True
@@ -1806,7 +2345,14 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                     df2 = getattr(self, "current_df2", pd.DataFrame())
                     combined = pd.concat([df1, df2]) if not df2.empty else df1
                     if col_name in combined.columns:
-                        cats = sorted([str(v) for v in combined[col_name].dropna().unique()])
+                        cats = sorted(
+                            {
+                                _normalize_cat_str(v)
+                                for v in combined[col_name].dropna().unique()
+                                if _normalize_cat_str(v) != ""
+                            },
+                            #key=_natural_sort_key,
+                        )
                         cfg["mappings"] = {cat: cat for cat in cats}
                 break
         self._generate_table_one()
@@ -1835,207 +2381,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         # Regenerate your table data using the fresh configs
         self._generate_table_one()
 
-    def _generate_table_one(self, df1=None, df2=None):
-        if df1 is None:
-            df1 = getattr(self, "current_df1", None)
-        if df2 is None:
-            df2 = getattr(self, "current_df2", None)
-            
-        if df1 is None or (hasattr(df1, "empty") and df1.empty):
-            self.table_one_data = []
-            return
-
-        # 🔥 Bidirectional check: Inspect both group filter states, mirroring _run_km_engine
-        # 🔥 Correctly check if dictionaries contain actual active filter selections (non-empty lists)
-        g1_checked = getattr(self, "g1_checked_values", {})
-        g1_min = getattr(self, "g1_custom_min", {})
-        g2_checked = getattr(self, "g2_checked_values", {})
-        g2_min = getattr(self, "g2_custom_min", {})
-
-        # True only if at least one list has items or min values exist
-        g1_active = any(isinstance(v, list) and len(v) > 0 for v in g1_checked.values()) or bool(g1_min)
-        g2_active = any(isinstance(v, list) and len(v) > 0 for v in g2_checked.values()) or bool(g2_min)
-
-        # True ONLY if neither group has active filters
-        is_full_cohort = not g1_active and not g2_active
-
-        if not getattr(self, "column_configs", None) or not isinstance(self.column_configs, list):
-            self.column_configs = []
-
-        existing_configs = {
-            cfg.get("name"): cfg 
-            for cfg in self.column_configs 
-            if isinstance(cfg, dict) and "name" in cfg
-        }
-
-        # Use combined dataframe for category discovery in comparative mode, or df1 for full cohort
-        combined_df = pd.concat([df1, df2]) if not is_full_cohort and df2 is not None and not df2.empty else df1
-        updated_configs = []
-
-        for col in combined_df.columns:
-            col_str = str(col)
-            
-            if hasattr(self, "columns_to_hide") and col_str in self.columns_to_hide:
-                continue
-            if hasattr(self, "csv_columns") and self.csv_columns and col_str not in self.csv_columns:
-                continue
-
-            if col_str.lower() not in ["time", "status", "futime", "fustat", "time_col", "event_col"]:
-                raw_cats = sorted([str(v) for v in combined_df[col].dropna().unique()])
-                
-                if col_str in existing_configs:
-                    cfg = existing_configs[col_str]
-                    if "mappings" not in cfg or not isinstance(cfg["mappings"], dict):
-                        cfg["mappings"] = {}
-                    for cat in raw_cats:
-                        if cat not in cfg["mappings"]:
-                            cfg["mappings"][cat] = cat
-                else:
-                    unique_count = len(raw_cats)
-                    var_type = "Categorical" if unique_count < 8 else "Continuous"
-                    cfg = {
-                        "name": col_str,
-                        "include": True,
-                        "label": col_str.replace(".", " ").replace("_", " ").title(),
-                        "type": var_type,
-                        "mappings": {}
-                    }
-                    if cfg.get("type") == "Categorical":
-                        col_lower = col_str.lower()
-                        if any(term in col_lower for term in ["sex", "gender"]):
-                            default_map = {}
-                            for cat in raw_cats:
-                                c_low = cat.strip().lower()
-                                if c_low in ["1", "1.0", "m", "male"]:
-                                    default_map[cat] = "Male"
-                                elif c_low in ["2", "2.0", "f", "female"]:
-                                    default_map[cat] = "Female"
-                                else:
-                                    default_map[cat] = cat
-                            cfg["mappings"] = default_map
-                        else:
-                            cfg["mappings"] = {cat: cat for cat in raw_cats}
-
-                updated_configs.append(cfg)
-
-        self.column_configs = updated_configs
-        table_rows = []
-        total_n = len(df1) if is_full_cohort else len(df1) + len(df2)
-
-        for cfg in self.column_configs:
-            if not isinstance(cfg, dict) or not cfg.get("include", True):
-                continue
-
-            col = cfg.get("name")
-            if not col:
-                continue
-
-            col_str = str(col)
-            if hasattr(self, "columns_to_hide") and col_str in self.columns_to_hide:
-                continue
-            if hasattr(self, "csv_columns") and self.csv_columns and col_str not in self.csv_columns:
-                continue
-
-            actual_col = None
-            norm_target = col_str.lower().replace(" ", "").replace(".", "").replace("_", "")
-            for df_col in df1.columns:
-                norm_df_col = str(df_col).lower().replace(" ", "").replace(".", "").replace("_", "")
-                if df_col == col or norm_df_col == norm_target:
-                    actual_col = df_col
-                    break
-
-            if not actual_col or actual_col not in df1.columns:
-                continue
-            if not is_full_cohort and df2 is not None and actual_col not in df2.columns:
-                continue
-
-            label = cfg.get("label", col)
-            var_type = cfg.get("type", "Continuous")
-
-            s1 = df1[actual_col].dropna()
-            s2 = df2[actual_col].dropna() if not is_full_cohort and df2 is not None else pd.Series(dtype=float)
-
-            if var_type == "Continuous":
-                mean1, sd1 = (s1.mean(), s1.std()) if not s1.empty else (0.0, 0.0)
-                g1_str = f"{mean1:.1f} ± {sd1:.1f}" if not s1.empty else "N/A"
-
-                if not is_full_cohort:
-                    mean2, sd2 = (s2.mean(), s2.std()) if not s2.empty else (0.0, 0.0)
-                    g2_str = f"{mean2:.1f} ± {sd2:.1f}" if not s2.empty else "N/A"
-                else:
-                    g2_str = ""
-
-                p_val_str = "N/A"
-                if not is_full_cohort and len(s1) > 1 and len(s2) > 1:
-                    try:
-                        if s1.std() > 0 or s2.std() > 0:
-                            t_stat, p_val = stats.ttest_ind(s1, s2, nan_policy='omit')
-                            if not pd.isna(p_val):
-                                p_val_str = f"{p_val:.3f}" if p_val >= 0.001 else "<0.001"
-                    except Exception:
-                        pass
-
-                table_rows.append({
-                    "variable": label,
-                    "type": "Continuous",
-                    "group1": g1_str,
-                    "group2": g2_str,
-                    "p_value": p_val_str if not is_full_cohort else ""
-                })
-
-            elif var_type == "Categorical":
-                table_rows.append({
-                    "variable": label,
-                    "type": "Header",
-                    "group1": "",
-                    "group2": "",
-                    "p_value": ""
-                })
-
-                if is_full_cohort or df2 is None or df2.empty:
-                    all_cats = sorted(list(s1.astype(str).unique()))
-                else:
-                    all_cats = sorted(list(set(s1.astype(str).unique()).union(set(s2.astype(str).unique()))))
-                
-                mappings = cfg.get("mappings", {})
-
-                p_val_str = "N/A"
-                if not is_full_cohort and df2 is not None and not df2.empty:
-                    try:
-                        contingency_table = pd.crosstab(
-                            pd.concat([df1[actual_col], df2[actual_col]]),
-                            pd.Series([1]*len(df1) + [2]*len(df2), name="group")
-                        )
-                        if contingency_table.shape[0] > 1 and contingency_table.shape[1] > 1:
-                            chi2, p_val, dof, ex = stats.chi2_contingency(contingency_table)
-                            if not pd.isna(p_val):
-                                p_val_str = f"{p_val:.3f}" if p_val >= 0.001 else "<0.001"
-                    except Exception:
-                        pass
-
-                for idx, cat in enumerate(all_cats):
-                    n1 = int((s1.astype(str) == cat).sum())
-                    pct1 = (n1 / len(s1) * 100) if len(s1) > 0 else 0.0
-                    g1_str = f"{n1} ({pct1:.1f}%)"
-
-                    if not is_full_cohort:
-                        n2 = int((s2.astype(str) == cat).sum())
-                        pct2 = (n2 / len(s2) * 100) if len(s2) > 0 else 0.0
-                        g2_str = f"{n2} ({pct2:.1f}%)"
-                    else:
-                        g2_str = ""
-
-                    display_cat = mappings.get(cat, cat)
-
-                    table_rows.append({
-                        "variable": display_cat,
-                        "type": "Categorical",
-                        "group1": g1_str,
-                        "group2": g2_str,
-                        "p_value": p_val_str if (not is_full_cohort and idx == 0) else ""
-                    })
-        
-        self.table_one_data = table_rows
+    
 
     def toggle_about_modal(self):
         self.show_about_modal = not self.show_about_modal
@@ -2069,59 +2415,54 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         self.feedback_success = False  # Reset success state on new submit
         yield
 
-        try:
-            # If K_SERVICE is not present, we are running locally -> force 127.0.0.1
-            if "K_SERVICE" not in os.environ:
-                db_host = "127.0.0.1"
-            else:
-                db_host = os.environ.get("DB_HOST", "127.0.0.1")
-            
-            connect_args = {
-                "dbname": os.environ.get("DB_NAME", "postgres"),
-                "user": os.environ.get("DB_USER", "postgres"),
-                "password": os.environ.get("DB_PASSWORD", ""),
-                "host": db_host,
-            }
-            
-            # Only include the port if connecting via TCP (local proxy). 
-            # Unix socket paths in Cloud Run do not use TCP ports.
-            if not db_host.startswith("/"):
-                connect_args["port"] = os.environ.get("DB_PORT", "5432")
+        user_identifier = getattr(self, "current_user", "anonymous")
+        rating_val = getattr(self, "feedback_rating", 5)
+        feedback_comment = self.feedback_text
 
-            # Connect to PostgreSQL using the appropriate local or production socket path
-            conn = psycopg2.connect(**connect_args)
-            cur = conn.cursor()
-            
-            insert_query = """
-                INSERT INTO feedback (user_id, rating, comments) 
-                VALUES (%s, %s, %s);
-            """
-            
-            user_identifier = getattr(self, "current_user", "anonymous")
-            rating_val = getattr(self, "feedback_rating", 5)
-            
-            cur.execute(insert_query, (user_identifier, rating_val, self.feedback_text))
-            conn.commit()
-            
-            cur.close()
-            conn.close()
-            print("Feedback saved successfully to PostgreSQL database.")
-            
+        def _insert_feedback_sync(actor_id: str, rating: int, comments: str) -> bool:
+            conn = None
+            try:
+                conn = get_db_connection()
+                with conn.cursor() as cur:
+                    insert_query = """
+                        INSERT INTO feedback (user_id, rating, comments)
+                        VALUES (%s, %s, %s);
+                    """
+                    cur.execute(insert_query, (actor_id, rating, comments))
+                conn.commit()
+                return True
+            except Exception as exc:
+                if conn:
+                    conn.rollback()
+                logger.error("Failed to save feedback to database: %s", exc)
+                return False
+            finally:
+                if conn:
+                    conn.close()
+
+        saved = await asyncio.to_thread(
+            _insert_feedback_sync,
+            user_identifier,
+            rating_val,
+            feedback_comment,
+        )
+
+        if saved:
+            logger.info("Feedback saved successfully to PostgreSQL database.")
+
             # Show success message
             self.feedback_success = True
             self.feedback_submitting = False
             yield  # Render the success state immediately
-            
+
             # Wait for 2 seconds so the user can read the confirmation message
             await asyncio.sleep(2)
-            
+
             # Automatically close modal and clear text
             self.show_feedback_modal = False
             self.feedback_text = ""
             self.feedback_success = False
-            
-        except Exception as e:
-            print(f"Failed to save feedback to database: {e}")
+        else:
             self.feedback_success = False
             self.feedback_submitting = False
 
@@ -2480,14 +2821,14 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         self.show_schema_preview = True
 
     def set_mapping_column(self, col: str):
-        """Select a column to map and extract its unique values."""
+        """Select a column to map and extract its unique values in natural order."""
         self.selected_mapping_column = col
         if self._df is not None and col in self._df.columns:
-            # Extract unique values and convert them to strings for display
             vals = self._df[col].dropna().unique().tolist()
-            self.mapping_source_values = [str(v) for v in vals]
+            sorted_vals = sorted((str(v) for v in vals), key=_natural_sort_key)
+            self.mapping_source_values = sorted_vals
             # Initialize the mapping dictionary with empty target values
-            self.user_value_mappings = {str(v): "" for v in vals}
+            self.user_value_mappings = {v: "" for v in sorted_vals}
 
     def update_single_mapping(self, orig_val: str, new_val: str):
         """Update the target mapping value for a specific source value."""
@@ -2859,8 +3200,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
     # ------------------------------------------------------------------------------------------------------------------------------------- #
     # ---------- Create CPH Analysis Report to meet world-class publication standards (such as STROBE and REMARK guidelines) -------------- #
     @rx.event
-    def export_cph_pdf_report(self):
-
+    async def export_cph_pdf_report(self):
         # --- 1. Fetch Metadata --- #
         base_dataset = getattr(self, "selected_dataset", "N/A")
         custom_file = getattr(self, "custom_filename", "")
@@ -2956,22 +3296,28 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             rows_cph_html = '<tr><td colspan="8" style="text-align: center; color: #64748b; padding: 12px;">No CPH analysis results available.</td></tr>'
 
         # --- 4. Helper Function to Convert Plotly Figures to Base64 ---
-        def figure_to_base64(fig_obj, width=850, height=360):
+        async def figure_to_base64(fig_obj, width=850, height=360):
             if not fig_obj:
                 return ""
             try:
-                img_bytes = fig_obj.to_image(format="png", width=width, height=height, scale=2)
+                img_bytes = await asyncio.to_thread(
+                    fig_obj.to_image,
+                    format="png",
+                    width=width,
+                    height=height,
+                    scale=2,
+                )
                 return base64.b64encode(img_bytes).decode("utf-8")
             except Exception as e:
                 print(f"DEBUG [PDF Image Export Warning]: {e}")
                 return ""
 
         # Generate image strings for all 5 figures
-        forest_b64 = figure_to_base64(getattr(self, "cph_fig", None), width=880, height=380)
-        calib_b64 = figure_to_base64(getattr(self, "cph_calibration_fig", None), width=850, height=340)
-        dca_b64 = figure_to_base64(getattr(self, "cph_dca_fig", None), width=850, height=340)
-        auc_b64 = figure_to_base64(getattr(self, "time_dep_auc_fig", None), width=850, height=320)
-        km_b64 = figure_to_base64(getattr(self, "risk_stratified_km_fig", None), width=850, height=340)
+        forest_b64 = await figure_to_base64(getattr(self, "cph_fig", None), width=880, height=380)
+        calib_b64 = await figure_to_base64(getattr(self, "cph_calibration_fig", None), width=850, height=340)
+        dca_b64 = await figure_to_base64(getattr(self, "cph_dca_fig", None), width=850, height=340)
+        auc_b64 = await figure_to_base64(getattr(self, "time_dep_auc_fig", None), width=850, height=320)
+        km_b64 = await figure_to_base64(getattr(self, "risk_stratified_km_fig", None), width=850, height=340)
 
         # --- 5. Extract Metrics for Summary Callout Cards ---
         sample_metrics_str = getattr(self, "cph_sample_metrics_text", "N/A")
@@ -3333,24 +3679,64 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         """
 
         # --- 7. Generate PDF with WeasyPrint ---
-        try:
-            from weasyprint import HTML
-            pdf_bytes = HTML(string=html_content).write_pdf()
-            return rx.download(data=pdf_bytes, filename="clinical_cph_journal_report_v2.pdf")
-        except Exception as e:
-            print(f"DEBUG [CPH PDF ERROR]: WeasyPrint CPH PDF Generation Error: {e}")
+        actor_email = (
+            getattr(self, "stripe_email", None)
+            or getattr(self, "persisted_email", None)
+            or getattr(self, "subscription_email", None)
+            or getattr(self, "email", None)
+            or ""
+        ).strip()
+    
+        if "Breast" in base_dataset or "GBSG2" in base_dataset:
+            dataset_source = "builtin_gbsg2"
+        elif "Lung" in base_dataset or "NCCTG" in base_dataset:
+            dataset_source = "builtin_ncctg"
+        else:
+            dataset_source = "custom_upload"
 
-        # --- 7. Generate PDF with WeasyPrint ---
+        timeline_vals = getattr(self, "timeline_values", None)
+        timeline_range = (
+            list(timeline_vals)
+            if isinstance(timeline_vals, (list, tuple)) and len(timeline_vals) == 2
+            else None
+        )
+        
         try:
             from weasyprint import HTML
-            pdf_bytes = HTML(string=html_content).write_pdf()
+
+            pdf_bytes = await asyncio.to_thread(HTML(string=html_content).write_pdf)
+
+            await asyncio.to_thread(
+                log_audit_event,
+                action="cph_pdf_exported",
+                actor=actor_email,
+                details={
+                    "report_type": "cox_proportional_hazards",
+                    "format": "pdf",
+                    "dataset_source": dataset_source,
+                    "timeline_range": timeline_range,
+                },
+            )
+
             return rx.download(data=pdf_bytes, filename="clinical_cph_journal_report_v2.pdf")
         except Exception as e:
             print(f"DEBUG [CPH PDF ERROR]: WeasyPrint CPH PDF Generation Error: {e}")
+            await asyncio.to_thread(
+                log_audit_event,
+                action="cph_pdf_export_failed",
+                actor=actor_email,
+                details={
+                    "report_type": "cox_proportional_hazards",
+                    "format": "pdf",
+                    "dataset_source": dataset_source,
+                    "reason": "pdf_render_error",
+                },
+            )
+            return
     
     # ------------------------------------------------------------------------------------------------------------------------------------ #
     # ------------ Create KM Analysis Report to meet world-class publication standards (such as STROBE and REMARK guidelines) ------------ #
-    def export_km_pdf_report(self):
+    async def export_km_pdf_report(self):
         if not getattr(self, "results_ready", False):
             return
             
@@ -3815,7 +4201,13 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         chart_html_block = ""
         try:
             fig_obj = getattr(self, "survival_fig_g1", getattr(self, "survival_fig", None))
-            img_bytes = fig_obj.to_image(format="png", width=900, height=450, scale=2)
+            img_bytes = await asyncio.to_thread(
+                fig_obj.to_image,
+                format="png",
+                width=900,
+                height=450,
+                scale=2,
+            )
             img_base64 = base64.b64encode(img_bytes).decode("utf-8")
             chart_html_block = f'''
             <div class="chart-container" style="margin-bottom: 30px;">
@@ -4110,13 +4502,59 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         </body>
         </html>
         '''
+        actor_email = (
+            getattr(self, "stripe_email", None)
+            or getattr(self, "persisted_email", None)
+            or getattr(self, "subscription_email", None)
+            or getattr(self, "email", None)
+            or ""
+        ).strip()
+    
+        if "Breast" in base_dataset or "GBSG2" in base_dataset:
+            dataset_source = "builtin_gbsg2"
+        elif "Lung" in base_dataset or "NCCTG" in base_dataset:
+            dataset_source = "builtin_ncctg"
+        else:
+            dataset_source = "custom_upload"
+
+        timeline_vals = getattr(self, "timeline_values", None)
+        timeline_range = (
+            list(timeline_vals)
+            if isinstance(timeline_vals, (list, tuple)) and len(timeline_vals) == 2
+            else None
+        )
 
         # Render PDF via Weasyprint
         try:
-            pdf_bytes = HTML(string=html_content).write_pdf()
+            pdf_bytes = await asyncio.to_thread(HTML(string=html_content).write_pdf)
+
+            await asyncio.to_thread(
+                log_audit_event,
+                action="km_pdf_exported",
+                actor=actor_email,
+                details={
+                    "report_type": "kaplan_meier",
+                    "format": "pdf",
+                    "dataset_source": dataset_source,
+                    "is_full_cohort": bool(is_full_cohort),
+                    "timeline_range": timeline_range,
+                },
+            )
+
             return rx.download(data=pdf_bytes, filename="clinical_km_journal_report.pdf")
         except Exception as e:
             print(f"PDF Generation Error: {e}")
+            await asyncio.to_thread(
+                log_audit_event,
+                action="km_pdf_export_failed",
+                actor=actor_email,
+                details={
+                    "report_type": "kaplan_meier",
+                    "format": "pdf",
+                    "dataset_source": dataset_source,
+                    "reason": "pdf_render_error",
+                },
+            )
             return
     
     @rx.var
@@ -4630,11 +5068,6 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
     show_model_error: bool = False
     show_variable_error: bool = False
 
-    # 🟢 A clean, instantaneous computed variable (No network lag!)
-    #@rx.var
-    #def variable_prereqs_missing(self) -> bool:
-    #    return (not self.selected_dataset) or (not self.selected_model)
-
     # 🟢 Custom handler for the Accordion Root
     async def watch_accordion_change(self, open_items: list[str] | str):
         # 🟢 Safety check: If Reflex passes a single string, wrap it in a list 
@@ -5073,6 +5506,14 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         # BEFORE modifying any state or clearing old data!
         if self.is_running_validation:
             return
+
+        actor_email = (
+            getattr(self, "stripe_email", None)
+            or getattr(self, "persisted_email", None)
+            or getattr(self, "subscription_email", None)
+            or getattr(self, "email", None)
+            or ""
+        ).strip()
         
         # 0. --- Clear any old Report Table 1 Selections
         #self.table_one_data = []
@@ -5102,15 +5543,18 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             # Fallback safeguard if model state hasn't been initialized yet
             if "Breast" in self.selected_dataset or "GBSG2" in self.selected_dataset:
                 df_active = load_gbsg2().copy()
+                dataset_source = "builtin_gbsg2"
                 self.metadata_info = "Source: GBSG2 Breast Cancer Study. Created: 1994. 686 patients with node-positive cancer."
             elif "Lung" in self.selected_dataset or "NCCTG" in self.selected_dataset:
                 df_active = load_lung().copy()
+                dataset_source = "builtin_ncctg"
                 self.metadata_info = "Source: NCCTG Lung Cancer Data (Loprinzi et al.). Created: 1994. Advanced lung cancer study."
             elif self.uploaded_filename and self.uploaded_data is not None and not self.uploaded_data.empty:
-                df_active = self.uploaded_data.copy()  
+                df_active = self.uploaded_data.copy()
+                dataset_source = "custom_upload"
                 self.metadata_info = f"Source: {self.uploaded_filename} ({len(self.uploaded_data)} rows). Custom cohort analysis."
                 self.is_custom_dataset = True
-            
+
             if df_active is not None:
                 df_active.columns = df_active.columns.str.lower().str.strip()
             else:
@@ -5122,26 +5566,33 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.is_custom_dataset = True
                 return  # Exit early safely
 
+        if "Breast" in self.selected_dataset or "GBSG2" in self.selected_dataset:
+            dataset_source = "builtin_gbsg2"
+        elif "Lung" in self.selected_dataset or "NCCTG" in self.selected_dataset:
+            dataset_source = "builtin_ncctg"
+        elif getattr(self, "is_custom_dataset", False) or self.uploaded_filename:
+            dataset_source = "custom_upload"
+
         # Resolve column names dynamically
-        time_col = self.selected_time_column if self.selected_time_column else 'time'
+        time_col = self.selected_time_column if self.selected_time_column else "time"
         event_col = self.selected_event_column
 
         # ------------------------------ PHASE B : UNIFIED VARIABLE & DATASET VALIDATION (Single Source of Truth) ----------------------------- #
-        self.inline_error_msg = "" 
+        self.inline_error_msg = ""
 
-        if self.selected_dataset == "" or df_active is None or df_active.empty: 
+        if self.selected_dataset == "" or df_active is None or df_active.empty:
             self.show_dataset_error = True
             self.inline_error_msg = "⚠️ Please select a valid dataset."
             has_error = True
 
-        elif self.selected_model == "": 
+        elif self.selected_model == "":
             self.show_model_error = True
-            #self.inline_error_msg = "⚠️ Please select a Survival Model."
+            # self.inline_error_msg = "⚠️ Please select a Survival Model."
             has_error = True
-            
+
         elif self.selected_model == "Cox Proportional Hazards" and len(self.cph_active_covariates) == 0:
             self.show_variable_error = True
-            #self.inline_error_msg = "⚠️ Please select at least one covariate."
+            # self.inline_error_msg = "⚠️ Please select at least one covariate."
             has_error = True
 
         # --- Time Column Validation ---
@@ -5150,7 +5601,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             self.show_variable_error = True
             has_error = True
         else:
-            time_series = pd.to_numeric(df_active[time_col], errors='coerce')
+            time_series = pd.to_numeric(df_active[time_col], errors="coerce")
             if time_series.isna().any():
                 self.time_error_msg = "Contains missing values"
                 self.show_variable_error = True
@@ -5167,7 +5618,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.show_variable_error = True
                 has_error = True
             else:
-                event_series = pd.to_numeric(df_active[event_col], errors='coerce')
+                event_series = pd.to_numeric(df_active[event_col], errors="coerce")
                 if event_series.isna().any():
                     self.event_error_msg = "Contains missing values"
                     self.show_variable_error = True
@@ -5189,23 +5640,29 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.open_sections.append("ms")
             if "dynamic_variables" not in self.open_sections and self.show_variable_error:
                 self.open_sections.append("dynamic_variables")
-            
-            yield 
+
+            yield
             await asyncio.sleep(2)
-            
+
             # --- CLEAR EVERYTHING INCLUDING THE NEW MESSAGES ---
             self.show_dataset_error = False
             self.show_model_error = False
             self.show_variable_error = False
-            self.time_error_msg = ""      
-            self.event_error_msg = ""     
-            self.is_running_validation = False 
-            yield 
+            self.time_error_msg = ""
+            self.event_error_msg = ""
+            self.is_running_validation = False
+            yield
             return
 
         # --------------------------------------- PHASE D : CORE MATH EXECUTION ENGINE (Success Path)------------------------------------------ #
         self.is_running_validation = True
-        yield 
+        yield
+
+        model_type = (
+            "kaplan_meier"
+            if self.selected_model == "Kaplan-Meier Survival"
+            else "cox_ph"
+        )
 
         try:
             # 🌟 SET FULL COHORT FLAG for Clinical Information Decision Support Box
@@ -5218,7 +5675,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
             # Auto-initialize timeline slider boundaries if uninitialized
             if df_active is not None and not df_active.empty:
                 if time_col in df_active.columns:
-                    max_val_raw = pd.to_numeric(df_active[time_col], errors='coerce').max()
+                    max_val_raw = pd.to_numeric(df_active[time_col], errors="coerce").max()
                     if not pd.isna(max_val_raw) and max_val_raw > 0:
                         calculated_max = int(np.ceil(max_val_raw))
                         if getattr(self, "timeline_max", 0) == 0 or self.timeline_values == [0, 0]:
@@ -5239,13 +5696,15 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.cph_log_rank_p = ""
                 self.cph_error_message = ""
 
-                self._run_km_engine(
-                    df=df_active, 
-                    days_input=upper_bound, 
-                    max_x=upper_bound       
+                # Wrap the heavy Kaplan-Meier engine call in a thread pool
+                await asyncio.to_thread(
+                    self._run_km_engine,
+                    df=df_active,
+                    days_input=upper_bound,
+                    max_x=upper_bound,
                 )
                 self.survival_fig = self.survival_fig_g1
-                
+
             elif self.selected_model == "Cox Proportional Hazards":
                 # 🧹 Clear Kaplan-Meier state variables when running CPH
                 self.survival_probability_text = ""
@@ -5257,34 +5716,62 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.at_risk_data = []
                 self.cohort_note = ""
 
-                if "Lung" in self.selected_dataset and 'sex' in df_active.columns:
-                    df_active['sex'] = df_active['sex'].map({1: 1, 2: 2, 'Male': 1, 'Female': 2}) 
+                if "Lung" in self.selected_dataset and "sex" in df_active.columns:
+                    df_active["sex"] = df_active["sex"].map({1: 1, 2: 2, "Male": 1, "Female": 2})
                 elif "Breast" in self.selected_dataset:
-                    if 'horTh' in df_active.columns:
-                        df_active['horTh'] = df_active['horTh'].map({'yes': 1, 'no': 0, 1: 1, 0: 0})
-                    if 'menostat' in df_active.columns:
-                        df_active['menostat'] = df_active['menostat'].map({'Post': 1, 'Pre': 0, 1: 1, 0: 0})
-                    if 'tgrade' in df_active.columns:
-                        df_active['tgrade'] = df_active['tgrade'].map({'I': 1, 'II': 2, 'III': 3, 1: 1, 2: 2, 3: 3})
+                    if "horTh" in df_active.columns:
+                        df_active["horTh"] = df_active["horTh"].map({"yes": 1, "no": 0, 1: 1, 0: 0})
+                    if "menostat" in df_active.columns:
+                        df_active["menostat"] = df_active["menostat"].map({"Post": 1, "Pre": 0, 1: 1, 0: 0})
+                    if "tgrade" in df_active.columns:
+                        df_active["tgrade"] = df_active["tgrade"].map({"I": 1, "II": 2, "III": 3, 1: 1, 2: 2, 3: 3})
 
-                self._run_cph_engine(df_active, upper_bound)
-                
+                # Wrap the heavy CPH engine and bootstrapping call in a thread pool
+                await asyncio.to_thread(
+                    self._run_cph_engine,
+                    df_active,
+                    upper_bound,
+                )
+
             if hasattr(self, "survival_fig_g1") and self.survival_fig_g1:
                 self.survival_fig_g1.update_layout(
                     xaxis_title=f"Timeline ({self.timeline_unit})",
                     xaxis=dict(
                         range=[self.timeline_values[0], self.timeline_values[1]],
-                        autorange=False
-                    )
+                        autorange=False,
+                    ),
                 )
 
             self.results_ready = True
 
+            await asyncio.to_thread(
+                log_audit_event,
+                action="analysis_executed",
+                actor=actor_email,
+                details={
+                    "model_type": model_type,
+                    "dataset_source": dataset_source,
+                    "row_count": int(len(df_active)),
+                    "covariate_count": len(self.cph_active_covariates) if model_type == "cox_ph" else 0,
+                    "timeline_range": [lower_bound, upper_bound],
+                    "is_full_cohort": bool(self.is_full_cohort),
+                },
+            )
+
         except ValueError as e:
-            print(f"DEBUG CPH Error: {e}")
-            self.show_variable_error = True    
+            logger.error("Model execution failed for actor=%s model=%s: %s", actor_email, model_type, e)
+            log_audit_event(
+                action="analysis_failed",
+                actor=actor_email,
+                details={
+                    "model_type": model_type,
+                    "dataset_source": dataset_source,
+                    "reason": "value_error",
+                },
+            )
+            self.show_variable_error = True
             return
-            
+
         finally:
             self.is_running_validation = False
             yield
@@ -5498,8 +5985,14 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 
                 # --- 🛠️ Centralized Gold Source: Populate mappings right here at birth --- #
                 if summary_type == "Categorical":
-                    unique_vals = [str(val) for val in sorted(active_df[col].dropna().unique())]
-                    mappings_list = [{"raw": val, "label": val} for val in unique_vals]
+                    norm_vals = list(
+                        dict.fromkeys(
+                            _normalize_cat_str(val)
+                            for val in sorted(active_df[col].dropna().unique())
+                            if _normalize_cat_str(val) != ""
+                        )
+                    )
+                    mappings_list = [{"raw": val, "label": val} for val in norm_vals]
                 else:
                     mappings_list = []
 
@@ -5639,9 +6132,6 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
     def _generate_smart_intervals(self, df: pd.DataFrame, col_name: str) -> list[dict]:
         """Universal pipeline to convert any continuous or categorical column into clean UI options."""
 
-        # Place this at the absolute top
-        #print(f"DEBUG START: Method called for column -> '{col_name}' with unique values: {df[col_name].unique()}")
-
         series = df[col_name].dropna()
         if series.empty:
             return []
@@ -5650,24 +6140,24 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         is_numeric = pd.api.types.is_numeric_dtype(series)
         unique_count = series.nunique()
 
-        #print(f"DEBUG COUNT: {col_name} has unique_count = {unique_count}")
-
         # Approach A: Low Cardinality Categories or Indicators (<= 4 values)
         if unique_count <= 4:
             unique_vals = list(series.unique())
-            
+
             # Universal Roman numeral map for clinical grades
             roman_map = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6}
             is_roman = all(str(v).strip().lower() in roman_map for v in unique_vals)
-            
-            # Prioritize explicit tgrade and Roman numeral ordering over broken pandas category sequences
-            if col_name.lower() == "tgrade" or is_roman:
-                sorted_vals = sorted(unique_vals, key=lambda x: roman_map.get(str(x).strip().lower(), 99))
+
+            if is_roman:
+                sorted_vals = sorted(
+                    unique_vals,
+                    key=lambda x: roman_map.get(str(x).strip().lower(), 99),
+                )
             elif hasattr(series, "dtype") and hasattr(series.dtype, "categories"):
                 cat_order = {val: i for i, val in enumerate(series.dtype.categories)}
                 sorted_vals = sorted(unique_vals, key=lambda x: cat_order.get(x, 99))
             else:
-                sorted_vals = sorted(unique_vals)
+                sorted_vals = sorted(unique_vals, key=lambda x: _natural_sort_key(str(x)))
 
             return [
                 {
@@ -5675,8 +6165,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                     "is_numeric": is_numeric,
                     "min": float(v) if is_numeric else None,
                     "max": float(v) if is_numeric else None,
-
-                    "is_custom_trigger": False
+                    "is_custom_trigger": False,
                 }
                 for v in sorted_vals
             ]
@@ -5728,9 +6217,10 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
         # Approach C: Textual Categorical variables with high card (e.g. Center ID names)
         else:
+            ordered_vals = sorted(series.unique(), key=lambda x: _natural_sort_key(str(x)))[:15]
             return [
                 {"label": str(x), "is_numeric": False, "min": None, "max": None, "is_custom_trigger": False}
-                for x in sorted(series.unique())[:15] # Protect viewport against extreme text dumps
+                for x in ordered_vals
             ]
 
     @rx.event
@@ -5873,18 +6363,61 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
         self.clear_results_display()
 
     async def handle_upload(self, files: list[rx.UploadFile]):
+        actor_email = (
+            _clean_str(self.user_email)
+            or _clean_str(self.persisted_email)
+            or _clean_str(getattr(self, "subscription_email", None))
+            or _clean_str(getattr(self, "current_user", None))
+            or "anonymous"
+        ).lower()
+
         for file in files:
+            file_ext = os.path.splitext((file.filename or "").lower())[1] or "unknown"
+
             try:
-                # Clear any previous upload error messages at the start
+                # --- 🔒 SUBSCRIPTION PAYWALL GATEWAY --- #
+                if not self.is_subscribed:
+                    log_audit_event(
+                        action="dataset_upload_rejected",
+                        actor=actor_email,
+                        details={
+                            "reason": "subscription_required",
+                            "file_ext": file_ext,
+                        },
+                    )
+                    self.upload_error = (
+                        "Active subscription required to upload proprietary datasets."
+                    )
+                    self.show_upgrade_modal = (
+                        True  # Automatically slide up the payment modal!
+                    )
+                    yield
+                    await asyncio.sleep(2)
+                    self.upload_error = ""
+                    yield
+                    return
+
+                # --- Clear any previous upload error messages at the start --- #
                 self.upload_error = ""
 
                 # Clear previous uploaded CLEANSED DATASET FRAME at the start
                 self._override_active_df = None
 
                 file_bytes = file.file.read()
-                
+                file_size_bytes = len(file_bytes)
+
                 # 1. Check if file size exceeds 25 MB (25 * 1024 * 1024 bytes)
-                if len(file_bytes) > 25 * 1024 * 1024:
+                if file_size_bytes > 25 * 1024 * 1024:
+                    log_audit_event(
+                        action="dataset_upload_rejected",
+                        actor=actor_email,
+                        details={
+                            "reason": "file_size_exceeded",
+                            "file_ext": file_ext,
+                            "file_size_bytes": file_size_bytes,
+                            "max_bytes": 25 * 1024 * 1024,
+                        },
+                    )
                     self.upload_error = f"File is too large ({file.filename}). Maximum allowed size is 25 MB."
                     yield                               # Push error to frontend instantly
                     await asyncio.sleep(2)              # Wait 4 seconds
@@ -5892,13 +6425,22 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                     yield                               # Push cleared state to hide it
                     return
 
-                filename_lower = file.filename.lower()
-                
-                if filename_lower.endswith('.csv'):
+                filename_lower = (file.filename or "").lower()
+
+                if filename_lower.endswith(".csv"):
                     df = pd.read_csv(io.BytesIO(file_bytes))
-                elif filename_lower.endswith(('.xlsx', '.xls')):
+                elif filename_lower.endswith((".xlsx", ".xls")):
                     df = pd.read_excel(io.BytesIO(file_bytes))
                 else:
+                    log_audit_event(
+                        action="dataset_upload_rejected",
+                        actor=actor_email,
+                        details={
+                            "reason": "unsupported_format",
+                            "file_ext": file_ext,
+                            "file_size_bytes": file_size_bytes,
+                        },
+                    )
                     # 2. Set the error message for invalid format
                     self.upload_error = f"Unsupported format: {file.filename}."
                     yield                                               # Push error to frontend instantly
@@ -5909,6 +6451,17 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
                 # 3. Check if row count exceeds the safe memory threshold (100,000 rows)
                 if len(df) > 100000:
+                    log_audit_event(
+                        action="dataset_upload_rejected",
+                        actor=actor_email,
+                        details={
+                            "reason": "row_limit_exceeded",
+                            "file_ext": file_ext,
+                            "row_count": int(len(df)),
+                            "col_count": int(len(df.columns)),
+                            "max_rows": 100000,
+                        },
+                    )
                     self.upload_error = f"Dataset has too many rows ({len(df):,} rows). Maximum allowed is 100,000."
                     yield                                               # Push error to frontend instantly
                     await asyncio.sleep(2)                              # Wait 4 seconds
@@ -5918,7 +6471,7 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
                 # --- Success Path Logic ---
                 self.cohort_note = ""
-                self.active_controls = [] 
+                self.active_controls = []
                 self.cph_active_covariates = []
                 self.group1_selected_cols = []
                 self.group2_selected_cols = []
@@ -5929,6 +6482,19 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
                 self.custom_filename = file.filename
                 self.metadata_info = f"Source: {self.uploaded_filename} ({len(df)} rows). Custom cohort analysis."
 
+                # Log successful in-memory dataset load (metadata only, zero PHI)
+                log_audit_event(
+                    action="custom_dataset_uploaded",
+                    actor=actor_email,
+                    details={
+                        "storage_mode": "in_memory_zero_persistence",
+                        "file_ext": file_ext,
+                        "file_size_bytes": file_size_bytes,
+                        "row_count": int(len(df)),
+                        "col_count": int(len(df.columns)),
+                    },
+                )
+
                 self.file_upload_success = True         # 🔥 Trigger the 2-second button text flash
                 yield
                 await asyncio.sleep(2)
@@ -5937,11 +6503,20 @@ The multivariable prognostic model demonstrates robust discrimination, calibrati
 
                 async for _ in self.update_dataset("Own Data (.csv/.xls)"):
                     yield
-                    
+
             except Exception as e:
+                logger.error("Dataset upload failed for actor=%s: %s", actor_email, e)
+                log_audit_event(
+                    action="dataset_upload_failed",
+                    actor=actor_email,
+                    details={
+                        "reason": "processing_error",
+                        "file_ext": file_ext,
+                    },
+                )
                 self.results_ready = False
                 self.show_schema_preview = False
-                
+
                 # 4. Set the runtime exception error message
                 self.upload_error = f"Upload failed: {str(e)}"
                 yield                                               # Push error to frontend instantly
@@ -7306,9 +7881,6 @@ def report_customization_panel():
             width="100%",
             spacing="3",
         ),
-        # Include the modal component inline so it mounts with the panel
-        #baseline_characteristics_modal(),
-        
         padding="14px 18px",
         background_color=rx.color("blue", 2),          
         border_radius="var(--radius-2)",                
@@ -7319,6 +7891,9 @@ def report_customization_panel():
 # ------------------- END DF Report Helper Function - Python ----------------------- #
 
 def render_col_config_row(cfg: dict):
+    
+    print("[8096: render_col... DBG HANDLER] <method_name> fired", flush=True)
+    
     return rx.hstack(
         # 1. Include Toggle Checkbox
         rx.checkbox(
@@ -7730,80 +8305,107 @@ def settings_sidebar():
         rx.vstack( 
             rx.text("MODEL SETTINGS", font_weight="bold", font_size="0.9em"),
             rx.accordion.root(
-                
+
                 # --- 📂 DATA SELECTION SECTION --- #
                 rx.accordion.item(
                     header="Data Selection",
                     value="data_selection",
                     content=rx.vstack(
                         rx.radio_group(
-                            ["Lung (NCCTG)", "Breast Cancer (GBSG2)", "Own Data (.csv/.xls)"], 
-                            value=State.selected_dataset, 
-                            on_change=State.update_dataset,
+                            ["Lung (NCCTG)", "Breast Cancer (GBSG2)", "Own Data (.csv/.xls)"],
+                            value=State.selected_dataset,
+                            on_change=State.update_dataset,  # This updates State.selected_dataset
                             direction="column",
                             spacing="2",
-                            size="1"
+                            size="1",
                         ),
-                        
+                        # CONDITIONAL GATEWAY: Check subscription status if "Own Data" is selected
                         rx.cond(
                             State.selected_dataset == "Own Data (.csv/.xls)",
-                            rx.box(
-                                rx.upload(
-                                    rx.hstack(
-                                        rx.icon(
-                                            "upload", 
-                                            size=11, 
-                                            color=rx.cond(State.file_upload_success, rx.color("green", 9), rx.color("blue", 9))
-                                        ), 
-                                        rx.text(
-                                            rx.cond(State.file_upload_success, "Uploading", "Upload File..."),
-                                            font_size="0.7em", 
-                                            font_weight="medium", 
-                                            color=rx.cond(State.file_upload_success, rx.color("green", 9), rx.color("blue", 9)), 
-                                            white_space="nowrap" 
-                                        ), 
-                                        spacing="1",
-                                        justify_content="center", 
-                                        align_items="center", 
-                                        height="100%", 
-                                        width="100%"
+                            rx.cond(State.is_subscribed,                # --- If subscribed, uppload file --- #
+                                rx.box(
+                                    rx.upload(
+                                        rx.hstack(
+                                            rx.icon(
+                                                "upload",
+                                                size=11,
+                                                color=rx.cond(
+                                                    State.file_upload_success,
+                                                    rx.color("green", 9),
+                                                    rx.color("blue", 9),
+                                                ),
+                                            ),
+                                            rx.text(
+                                                rx.cond(
+                                                    State.file_upload_success,
+                                                    "Uploading",
+                                                    "Upload File...",
+                                                ),
+                                                font_size="0.7em",
+                                                font_weight="medium",
+                                                color=rx.cond(
+                                                    State.file_upload_success,
+                                                    rx.color("green", 9),
+                                                    rx.color("blue", 9),
+                                                ),
+                                                white_space="nowrap",
+                                            ),
+                                            spacing="1",
+                                            justify_content="center",
+                                            align_items="center",
+                                            height="100%",
+                                            width="100%",
+                                        ),
+                                        id="upload_csv",
+                                        border=rx.cond(
+                                            State.file_upload_success,
+                                            f"1px solid {rx.color('green', 5)}",
+                                            f"1px solid {rx.color('blue', 5)}",
+                                        ),
+                                        background_color=rx.cond(
+                                            State.file_upload_success,
+                                            rx.color("green", 2),
+                                            rx.color("blue", 2),
+                                        ),
+                                        border_radius="var(--radius-1)",
+                                        padding="0",
+                                        height="22px",
+                                        cursor="pointer",
+                                        width="100%",
+                                        style={
+                                            "_hover": {
+                                                "background_color": rx.cond(
+                                                    State.file_upload_success,
+                                                    rx.color("green", 3),
+                                                    rx.color("blue", 3),
+                                                )
+                                            }
+                                        },
+                                        on_drop=State.handle_upload(
+                                            rx.upload_files(upload_id="upload_csv")
+                                        ),
                                     ),
-                                    id="upload_csv", 
-                                    border=rx.cond(
-                                        State.file_upload_success, 
-                                        f"1px solid {rx.color('green', 5)}", 
-                                        f"1px solid {rx.color('blue', 5)}"
-                                    ), 
-                                    background_color=rx.cond(
-                                        State.file_upload_success, 
-                                        rx.color("green", 2), 
-                                        rx.color("blue", 2)
-                                    ), 
-                                    border_radius="var(--radius-1)", 
-                                    padding="0", 
-                                    height="22px",            
-                                    cursor="pointer", 
-                                    width="100%",
-                                    style={
-                                        "_hover": {
-                                            "background_color": rx.cond(
-                                                State.file_upload_success, 
-                                                rx.color("green", 3), 
-                                                rx.color("blue", 3)
-                                            )
-                                        }
-                                    },
-                                    on_drop=State.handle_upload(rx.upload_files(upload_id="upload_csv"))
+                                    margin_top="2px",
+                                    margin_left="20px",
+                                    width="115px",
+                                    height="26px",
+                                    display="flex",
+                                    align_items="center",
                                 ),
-                                margin_top="2px",            
-                                margin_left="20px",            
-                                width="115px",
-                                height="26px",
-                                display="flex",
-                                align_items="center",
-                            )
+                                
+                                rx.button(      # -- ELSE: If NOT subscribed, show "Unlock Upload" to trigger the modal --- #
+                                    "Unlock Upload",
+                                    size="1",
+                                    variant="soft",
+                                    color_scheme="blue",
+                                    on_click=State.trigger_upgrade_flow,  # Opens Subscription Options Modal
+                                    margin_top="2px",
+                                    margin_left="20px",
+                                    height="24px",
+                                    font_size="0.65em",
+                                ),
+                            ),
                         ),
-
                         # Inline error message right beneath the upload field
                         rx.cond(
                             State.upload_error != "",
@@ -7816,10 +8418,10 @@ def settings_sidebar():
                             ),
                         ),
                         spacing="1",
-                        margin_top="2px",            
-                        margin_left="20px",           
+                        margin_top="2px",
+                        margin_left="20px",
                         align_items="start",
-                    )
+                    ),
                 ),
 
                 # 📊 MODEL SELECTION SECTION
@@ -8159,7 +8761,6 @@ def settings_sidebar():
 
 # ---------------------------------------------------------------------------------------------------------------- #
 # --- Python Functions outside of State called in Index to create Statistical Table below Number-at-Risk Table --- #
-
 def manual_strata_sandbox_ui() -> rx.Component:
     available_covariates = ["tgrade", "pnodes", "horth", "menostat", "tsize", "progrec", "estrec"]
     
@@ -8390,9 +8991,9 @@ def render_stats_column(title, tooltip_text=None):
 def disclaimer_modal() -> rx.Component:
     return rx.dialog.root(
         rx.dialog.content(
-            rx.dialog.title("Legal Terms & Clinical Disclaimer"),
+            rx.dialog.title("Legal & Privacy Terms & Clinical Disclaimer"),
             rx.dialog.description(
-                "Please review the terms governing the use of ClinicalPrognosis.app.",
+                "Please review the terms and privacy practices governing the use of ClinicalPrognosis.app.",
                 size="2",
                 color="gray",
             ),
@@ -8433,6 +9034,17 @@ def disclaimer_modal() -> rx.Component:
                 rx.text(
                     "Users are solely responsible for validating input data integrity, proper column mapping (time and event variables), "
                     "and configuration parameters prior to interpreting or exporting analytical reports.",
+                    font_size="13px",
+                ),
+
+                rx.heading("6. Privacy, Data Processing & Browser Storage", size="3", weight="bold"),
+                rx.text(
+                    "Uploaded clinical datasets are processed strictly in memory via zero-persistence byte-stream handling and are "
+                    "never written to permanent server storage. To maintain an active subscription session and avoid repeated sign-ins, "
+                    "this application stores strictly necessary session state in the browser's local storage (localStorage), including "
+                    "subscriber email address, subscription status flag, and last verification timestamp. No clinical datasets or "
+                    "protected health information (PHI) are stored in browser storage. Payment processing and recurring billing are "
+                    "handled securely by Stripe.",
                     font_size="13px",
                 ),
                 spacing="3",
@@ -8633,6 +9245,96 @@ def render_cph_table_one():
         border_radius="8px",
     )
 
+# --------------------------------------- MODAL FOR SUBSCRIPTION BILLING for Uploading own Datasets -------------------------------------- #
+def upgrade_modal():
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.vstack(
+                rx.heading("Analyze Your Proprietary Research Data", size="4"),
+                rx.text(
+                    "Unlock custom dataset uploads (.csv / .xlsx), automated"
+                    " data preprocessing, and full manuscript generation for"
+                    " your own clinical cohorts.",
+                    color="gray.600",
+                    font_size="0.9em",
+                ),
+                # Side-by-side Plan Cards
+                rx.hstack(
+                    rx.card(
+                        rx.vstack(
+                            rx.heading("Monthly Research Pass", size="3"),
+                            rx.text("Ideal for single-manuscript analysis."),
+                            rx.button(
+                                "Select Monthly",
+                                size="3",
+                                on_click=lambda: State.proceed_to_checkout(
+                                    "monthly"
+                                ),
+                            ),
+                        )
+                    ),
+                    rx.card(
+                        rx.vstack(
+                            rx.heading("Annual Investigator Plan", size="3"),
+                            rx.text("Best for ongoing clinical studies."),
+                            rx.button(
+                                "Select Annual",
+                                size="3",
+                                color_scheme="blue",
+                                on_click=lambda: State.proceed_to_checkout(
+                                    "annual"
+                                ),
+                            ),
+                        )
+                    ),
+                    spacing="4",
+                ),
+                
+                # --- Divider for Returning Users ---
+                rx.divider(),
+                
+                # --- Email Restoration Section ---
+                rx.vstack(
+                    rx.text("Already subscribed? Restore access via email:", size="2", weight="medium", color="gray.700"),
+                    rx.hstack(
+                        rx.input(
+                            placeholder="researcher@institution.org",
+                            value=State.restore_email_input,
+                            on_change=State.set_restore_email_input,
+                            size="2",
+                            width="100%",
+                        ),
+                        rx.button(
+                            "Restore",
+                            size="2",
+                            variant="soft",
+                            on_click=State.restore_subscription_by_email,
+                        ),
+                        spacing="2",
+                        width="100%",
+                    ),
+                    # Conditional error message if restoration fails
+                    rx.cond(
+                        State.restore_error_message != "",
+                        rx.text(State.restore_error_message, color="red", size="1"),
+                        rx.fragment(),
+                    ),
+                    spacing="2",
+                    width="100%",
+                ),
+                
+                rx.button(
+                    "Cancel",
+                    variant="soft",
+                    color_scheme="gray",
+                    size="3",
+                    on_click=State.close_upgrade_modal,
+                ),
+                spacing="4",
+            )
+        ),
+        open=State.show_upgrade_modal,
+    )
 
 # --------------------------------------------------------------------------------------------------------------------------------------- #
 # --------------------------------------------------- MAIN DISPLAY INDEX FUNCTION ------------------------------------------------------- #
@@ -8649,9 +9351,8 @@ def index():
         ],
     }
         
-    return rx.center(   # --- holds the entire layout frame
+    return rx.box(   # --- OUTER RX.BOX holds the entire layout frame --- #
         rx.vstack(      # --- parent vertical stack managing top title + main split content
-           
             # 1. --- Top Header Bar (Title centered, buttons on the right) ---
             rx.hstack(
                 # Left side: Clean left-aligned heading with subtle subtitle styling if desired
@@ -8681,7 +9382,7 @@ def index():
                         cursor="pointer",
                     ),
                     rx.button(
-                        rx.hstack(rx.icon("scale", size=14), rx.text("Legal"), spacing="1"),
+                        rx.hstack(rx.icon("scale", size=14), rx.text("Legal & Privacy"), spacing="1"),
                         on_click=State.toggle_disclaimer_modal,
                         size="1",
                         variant="outline",
@@ -8706,10 +9407,11 @@ def index():
                 padding_left="24px",
                 padding_right="24px",
                 border_bottom=f"1px solid {rx.color('slate', 4)}",
-            ),
+                flex_shrink="0",
+            ),  # --- End RX.HSTACK --- #
 
             # 2. Main content split side-by-side
-            rx.hstack(
+            rx.hstack(      # --- holding both vertical columns: LEFT COLUMN and RIGHT COLUMN --- #
                 # --- Left Column (Wider content area)
                 rx.vstack(  # --- dedicated left-side rx.vstack locked down so it never collapses
                     rx.cond(
@@ -8765,12 +9467,12 @@ def index():
                                         "_hover": {"background_color": rx.color("blue", 3)}
                                     }
                                 ),
-
+    
                                 # 🎯 Button for Baseline Characteristics Modal
                                 rx.tooltip(
                                     rx.button(
                                         rx.hstack(
-                                            rx.icon(tag="sliders", size=11),
+                                            rx.icon(tag="sliders_horizontal", size=11),
                                             rx.text("Baseline Characteristics"),
                                             spacing="1",
                                             justify_content="center",
@@ -8955,6 +9657,7 @@ def index():
                                     width="100%",
                                     padding_x="0em",
                                 ),
+                                
                             ),  # --- END RX.HSTACK 
                             margin_bottom="1em",
                             width="100%",
@@ -9017,10 +9720,6 @@ def index():
                                         # 2. -------------------------------- The Data Preview Tab Content ----------------------------- #
                                         rx.tabs.content(
                                             rx.vstack(
-                                                #rx.cond(
-                                                    #State.selected_dataset == "Own Data (.csv/.xls)",
-                                                    #True,   # <--- Forces it to always pass through
-
                                                 # -------------------- Blue Rectangle Box for Data Manipulation Buttons -------------------- #
                                                 rx.box(
                                                     rx.vstack(
@@ -9586,7 +10285,7 @@ def index():
                                                                             rx.cond(
                                                                                 State.mapping_source_values.length() > 0,
                                                                                 rx.vstack(
-                                                                                    rx.text("Map existing values to new values:", font_size="0.75em", color=rx.color("slate", 10)),
+                                                                                    rx.text("Map values to distinct numbers (0, 1, 2...)", font_size="0.75em", color=rx.color("slate", 10)),
                                                                                     rx.box(
                                                                                         rx.vstack(
                                                                                             rx.foreach(
@@ -9622,7 +10321,7 @@ def index():
                                                                                     spacing="2",
                                                                                     width="100%",
                                                                                 ),
-                                                                                rx.text("Select a column above to configure mappings.", font_size="0.75em", color=rx.color("slate", 10))
+                                                                                rx.text("Select a column above to configure a.", font_size="0.75em", color=rx.color("slate", 10))
                                                                             ),
                                                                             spacing="2",
                                                                             width="240px",
@@ -10703,30 +11402,44 @@ def index():
                     width="740px",
                     max_width="740px",
                     min_width="740px",
+                    height="100%",
+                    max_height="100%",
+                    #overflow_y="auto",
+                    padding_right="12px",
                     align="stretch",
-                ),  # --- END OF RX.VSTACK ---
+                    style={"overflowY": "auto"},
+                ),  # --- END OF RX.VSTACK INNER LEFT COLUMN --- #
 
-                # --- Right Column (Smaller Menu Sidebar area)
+                # --- INNER RIGHT COLUMN (Smaller Menu Sidebar area) --- #
                 rx.box(     # --- DEFINING THE SIZE OF THE MENU SIDEBAR
                     settings_sidebar(), 
                     width="320px",
                     min_width="320px",  # Prevents shrinking
                     max_width="320px",  # Prevents growing
+                    height="100%",
+                    max_height="100%",
+                    padding_right="8px",
                     flex_shrink="0",
                     flex_grow="0",      # Prevents expanding
-                ),  # --- END OF RX.BOX ---
+                    style={"overflowY": "auto", "overflowX": "hidden"},
+                ),  # --- END OF RX.BOX INNER RIGHT COLUMN --- #
                 
-                # --- ROW CONTAINER RX.HSTACK HOLDING BOTH COLUMNS: DATA TABLE/PLOTS/RESULTS AND SIDEBAR MENUE
-                width="100%",
-                max_width="1380px",
-                #min_width="1380px",
-                justify="center",
+                width="max-content",
+                min_width="max-content",
+                height="100%",
+                flex="1",
+                min_height="0",
+                justify="start",
                 position="relative",
-                align_items="start",
-                padding="2em",
+                align_items="stretch",
+                padding="1.5em 2em",
                 spacing="6",
-            ), # --- END OF RX.HSTACK ---
-
+            ), # --- END OF RX.HSTACK holding both vertical columns: LEFT COLUMN and RIGHT COLUMN --- #
+            
+            width="100%",
+            height="100%",
+            spacing="0",
+            align="stretch",
         ),   # --- END OF OVERALL OUTER RX.VSTACK FOR CENTURING HEADLINE Clinical Prognosis Platform (CPP)
 
         # 1. About Modal Dialog
@@ -10935,14 +11648,20 @@ def index():
         # 🌟 Disclaimer Modal here alongside your other modals
         disclaimer_modal(),
 
+        # 🌟 Subscription Upgrade Modal
+        upgrade_modal(),   
+
         # 🌟 Legal Footer here at the bottom of the page content tree
         # legal_footer(),
 
         # Root container rx.center properties OUTER FRAMEBOX
-        width="100%",          # --- rx.center spans full browser width
+        width="100%",          # --- rx.box spans full browser width
+        height="100vh",
+        overflow_x="auto",
+        overflow_y="hidden",
         position="relative",
-        padding_top="3em", # --- vertical distance to the top of the browser window
-    )   # --- END OF RX.CENTER
+        padding_top="3em",      # --- vertical distance to the top of the browser window
+    )   # --- END OF RX.BOX OUTER LAYOUT CONTAINER
 
 app = rx.App(
     stylesheets=["style.css"],
@@ -10950,4 +11669,10 @@ app = rx.App(
         rx.script(src="/table_sync.js"),
     ],
 )
-app.add_page(index, title="Clinical Prognosis Platform (CPP)", route="/")
+#app.add_page(index, title="Clinical Prognosis Platform (CPP)", route="/", on_load=State.check_payment_return)
+app.add_page(
+    index,
+    title="Clinical Prognosis Platform (CPP)",
+    route="/",
+    on_load=[State.check_persisted_session, State.check_payment_return],
+)
